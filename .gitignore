@@ -1,0 +1,8 @@
+/src/.obj/
+/src/lscan
+/src/lscan.exe
+*.bin
+*.log
+*.sqlite
+*.sqlite-journal
+.vscode/
