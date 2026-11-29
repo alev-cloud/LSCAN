@@ -13,6 +13,7 @@ class Graph {
 private:
     string graph_dir;
     string graph_name;
+    string index_dir;
 
     ui n;
     ui max_label;
@@ -26,7 +27,6 @@ private:
 
     uint32_t to_local_mask(uint32_t global_mask, uint32_t partition_mask);
     uint32_t to_global_mask(uint32_t local_mask, uint32_t partition_mask);
-    vector<IndexEntry> extract_minimal_entries(const vector<uint32_t>& values);
     uint32_t lookup_value(const vector<IndexEntry>& entries, uint32_t query_mask);
     void build_label_partitions(const vector<uint32_t>& masks, vector<uint32_t>& partition_masks,
                                 vector<uint32_t>& mask_partition_ids);
@@ -69,7 +69,7 @@ private:
     }
 
 public:
-    Graph(const char* input_dir, const char* name);
+    Graph(const char* input_dir, const char* name, const char* output_dir = nullptr);
     ~Graph();
 
     int encode_label_set(string label_set);

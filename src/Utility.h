@@ -19,7 +19,7 @@
 #include <sstream>
 #include <iostream>
 #include <algorithm>
-#include <sys/time.h>
+#include <stdexcept>
 #include <unordered_map>
 typedef unsigned int ui;
 

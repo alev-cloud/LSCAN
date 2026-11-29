@@ -1,7 +1,13 @@
 # LSCAN
 
 LSCAN performs label-constrained structural clustering on edge-labeled graphs.
-The implementation builds DLS-Index and performs clustering queries.
+It builds DLS-Index with **DLS-Constr\*** and answers clustering queries with
+**DLS-Query**.
+
+DLS-Constr\* partitions local labels, processes label subsets in increasing
+cardinality, and prunes strict supersets once a subset reaches its partition's
+maximum count. The index stores minimal label sets and their counts in the
+degree and common-neighbor-count sub-indexes.
 
 ## Build
 
@@ -13,20 +19,18 @@ make -C src
 
 ## Input format
 
-The graph is stored as a text file:
-
 ```text
 n label_count
 u v label
 ...
 ```
 
-Vertices are numbered from `1` to `n`. Labels are numbered from `1` to
-`label_count`. Each row represents an undirected edge with one label.
-For an edge with multiple labels, provide one row per label. Repeated edge
-pairs are merged by taking the union of their labels; self-loops are ignored.
+Vertices are numbered from `1` to `n`; labels are numbered from `1` to
+`label_count`. Each row represents an undirected edge with one label. For a multi-label edge, provide one row per label.
+Repeated vertex pairs are merged by taking the union of their labels;
+self-loops are ignored.
 
-## Build the index
+## Construct the index
 
 ```bash
 ./src/lscan /path/to/graph-directory graph.txt 1 0
@@ -38,6 +42,13 @@ The index is written to the graph directory:
 - `CNO.bin`: common-neighbor-count sub-index ($\mathcal{DLS}^{\mathrm{cn}}$).
 - `cno_offsets.bin`: offsets for source-vertex blocks in `CNO.bin`.
 
+To use a separate index directory, create it and pass it as the final argument:
+
+```bash
+mkdir -p /path/to/index-directory
+./src/lscan /path/to/graph-directory graph.txt 1 0 /path/to/index-directory
+```
+
 ## Run a query
 
 ```bash
@@ -46,12 +57,18 @@ printf '0.65 3 1_3_4\n' | ./src/lscan /path/to/graph-directory graph.txt 0 1
 
 The query input is `epsilon mu labels`. Separate label IDs with underscores.
 The example uses `epsilon = 0.65`, `mu = 3`, and the label set `{1, 3, 4}`.
-The final two command-line arguments enable index construction and querying,
-respectively (`1` enables the operation; `0` disables it).
+The two `0`/`1` arguments enable index construction and querying, respectively.
+If the index is stored separately, append the same index directory:
 
-Query results are saved in the graph directory as `epsilon-mu-mask.txt`.
-The mask encodes label `i` at bit `i - 1`. Each result includes the query
-parameters, measured query time, cluster memberships, and core-vertex flags.
+```bash
+printf '0.65 3 1_3_4\n' | ./src/lscan /path/to/graph-directory graph.txt 0 1 /path/to/index-directory
+```
+
+Results are saved beside the index as `epsilon-mu-mask.txt`. Label `i` occupies
+bit `i - 1` in the mask. Each result contains the query parameters, measured
+query time, cluster memberships, and core-vertex flags. Query time covers index
+lookup, similarity evaluation, and clustering; index I/O and result writing
+are excluded.
 
 ## Source files
 

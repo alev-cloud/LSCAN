@@ -1,7 +1,83 @@
 #include "Graph.h"
 
-Graph::Graph(const char* input_dir, const char* name)
-    : graph_dir(input_dir ? input_dir : ""), graph_name(name ? name : ""), n(0), max_label(0) {}
+namespace {
+
+void sort_index_entries(vector<IndexEntry>& entries) {
+    sort(entries.begin(), entries.end(), [](const IndexEntry& a, const IndexEntry& b) {
+        if (a.value != b.value)
+            return a.value > b.value;
+        const int a_bits = __builtin_popcount(a.mask);
+        const int b_bits = __builtin_popcount(b.mask);
+        if (a_bits != b_bits)
+            return a_bits < b_bits;
+        return a.mask < b.mask;
+    });
+}
+
+template <typename Count>
+vector<IndexEntry> collect_minimal_entries(uint32_t label_count, uint32_t capacity,
+                                           Count evaluate_count, uint64_t& evaluated) {
+    vector<IndexEntry> entries;
+    if (label_count == 1) {
+        const uint32_t value = evaluate_count(1);
+        ++evaluated;
+        if (value != 0)
+            entries.push_back({value, 1});
+        return entries;
+    }
+
+    const uint32_t table_size = uint32_t{1} << label_count;
+    // At the next level, an unvisited immediate subset was pruned at saturation.
+    vector<uint32_t> values(table_size, capacity);
+    values[0] = 0;
+    vector<uint32_t> level, next;
+    for (uint32_t bit = 1; bit < table_size; bit <<= 1)
+        level.push_back(bit);
+
+    while (!level.empty()) {
+        next.clear();
+        for (uint32_t mask : level) {
+            uint32_t subset_max = 0;
+            for (uint32_t bits = mask; bits != 0; bits &= bits - 1u) {
+                subset_max = max(subset_max, values[mask ^ (bits & (0u - bits))]);
+                if (subset_max == capacity)
+                    break;
+            }
+            if (subset_max == capacity)
+                continue;
+
+            const uint32_t value = evaluate_count(mask);
+            ++evaluated;
+            values[mask] = value;
+            if (value > subset_max)
+                entries.push_back({value, mask});
+
+            if (value == capacity)
+                continue;
+            // Append only larger bits: every subset has one generating parent.
+            // Nonminimal and zero-count subsets must still expand until saturation.
+            const uint32_t highest = uint32_t{1} << (31 - __builtin_clz(mask));
+            for (uint32_t bit = highest << 1; bit < table_size; bit <<= 1)
+                next.push_back(mask | bit);
+        }
+        level.swap(next);
+    }
+    sort_index_entries(entries);
+    return entries;
+}
+
+void finish_index_file(FILE* file, const char* name) {
+    const bool failed = ferror(file) != 0;
+    const int closed = fclose(file);
+    if (failed || closed != 0)
+        throw runtime_error(string("Cannot finish writing ") + name);
+}
+
+} // namespace
+
+Graph::Graph(const char* input_dir, const char* name, const char* output_dir)
+    : graph_dir(input_dir ? input_dir : ""), graph_name(name ? name : ""),
+      index_dir(output_dir ? output_dir : graph_dir), n(0), max_label(0) {}
 
 Graph::~Graph() {}
 
@@ -53,42 +129,6 @@ uint32_t Graph::to_global_mask(uint32_t local_mask, uint32_t partition_mask) {
         ++local_bit;
     }
     return global;
-}
-
-vector<IndexEntry> Graph::extract_minimal_entries(const vector<uint32_t>& values) {
-    vector<IndexEntry> result;
-    const uint32_t table_size = static_cast<uint32_t>(values.size());
-
-    // Monotonic counts make immediate subsets sufficient for minimality.
-    // The empty mask is implicit and is not stored.
-    for (uint32_t mask = 1; mask < table_size; ++mask) {
-        const uint32_t value = values[mask];
-        bool minimal = true;
-
-        for (uint32_t bits = mask; bits != 0; bits &= (bits - 1u)) {
-            const uint32_t bit = bits & (0u - bits);
-            const uint32_t sub = mask ^ bit;
-            if (values[sub] == value) {
-                minimal = false;
-                break;
-            }
-        }
-
-        if (minimal)
-            result.push_back({value, mask});
-    }
-
-    // Descending count, then increasing set size and mask.
-    sort(result.begin(), result.end(), [](const IndexEntry& a, const IndexEntry& b) {
-        if (a.value != b.value)
-            return a.value > b.value;
-        const int a_bits = __builtin_popcount(a.mask);
-        const int b_bits = __builtin_popcount(b.mask);
-        if (a_bits != b_bits)
-            return a_bits < b_bits;
-        return a.mask < b.mask;
-    });
-    return result;
 }
 
 uint32_t Graph::lookup_value(const vector<IndexEntry>& entries, uint32_t query_mask) {
@@ -174,19 +214,32 @@ void Graph::build_index() {
         return;
     }
     ui u, v, label;
-    fscanf(f, "%u %u", &n, &max_label);
+    if (fscanf(f, "%u %u", &n, &max_label) != 2 || max_label > 31) {
+        fclose(f);
+        throw runtime_error("Invalid graph header (expected n and at most 31 labels)");
+    }
+    printf("[Graph] vertices=%u labels=%u\n", n, max_label);
 
     adj.clear();
     adj.assign(n + 1, unordered_map<ui, int>());
 
     // Merge repeated undirected pairs by taking the union of their labels.
-    while (fscanf(f, "%u %u %u", &u, &v, &label) == 3) {
+    int fields = 0;
+    while ((fields = fscanf(f, "%u %u %u", &u, &v, &label)) == 3) {
+        if (u == 0 || v == 0 || u > n || v > n || label == 0 || label > max_label) {
+            fclose(f);
+            throw runtime_error("Vertex or label ID is outside the graph header range");
+        }
         if (u == v)
             continue;
         int bit = (1 << (label - 1));
 
         adj[u][v] |= bit;
         adj[v][u] |= bit;
+    }
+    if (fields != EOF || ferror(f)) {
+        fclose(f);
+        throw runtime_error("Incomplete or invalid graph edge record");
     }
     fclose(f);
 
@@ -195,13 +248,14 @@ void Graph::build_index() {
 }
 
 void Graph::build_degree_index() {
-    FILE* f_nei = fopen((graph_dir + "/NEI.bin").c_str(), "wb");
+    const auto build_start = chrono::steady_clock::now();
+    FILE* f_nei = fopen((index_dir + "/NEI.bin").c_str(), "wb");
     if (!f_nei) {
-        perror("NEI.bin open failed");
-        return;
+        throw runtime_error("Cannot open NEI.bin for writing");
     }
 
     long long bytes = 0;
+    uint64_t total_partitions = 0, total_entries = 0, total_subsets = 0;
 
     for (ui u = 1; u <= n; ++u) {
         unordered_map<uint32_t, uint32_t> freq;
@@ -222,30 +276,33 @@ void Graph::build_degree_index() {
         build_label_partitions(masks, partition_masks, mask_partition_ids);
 
         const uint32_t partition_count = static_cast<uint32_t>(partition_masks.size());
+        total_partitions += partition_count;
         fwrite(&partition_count, sizeof(uint32_t), 1, f_nei);
         bytes += sizeof(uint32_t);
 
         for (uint32_t c = 0; c < partition_count; ++c) {
             const uint32_t partition_mask = partition_masks[c];
-            const uint32_t local_m = static_cast<uint32_t>(__builtin_popcount(partition_mask));
-            const uint32_t table_size = uint32_t{1} << local_m;
+            const uint32_t label_count = static_cast<uint32_t>(__builtin_popcount(partition_mask));
             vector<pair<uint32_t, uint32_t>> local_edges;
+            uint32_t capacity = 0;
             for (size_t i = 0; i < masks.size(); ++i) {
                 if (mask_partition_ids[i] == c) {
                     local_edges.emplace_back(to_local_mask(masks[i], partition_mask),
                                              freq[masks[i]]);
+                    capacity += freq[masks[i]];
                 }
             }
-            vector<uint32_t> values(table_size, 0);
-            for (uint32_t q = 0; q < table_size; ++q) {
+            auto evaluate_count = [&](uint32_t q) {
                 uint32_t ordinary_degree = 0;
                 for (const auto& [edge_local, count] : local_edges) {
                     if ((edge_local & q) != 0)
                         ordinary_degree += count;
                 }
-                values[q] = ordinary_degree;
-            }
-            vector<IndexEntry> entries = extract_minimal_entries(values);
+                return ordinary_degree;
+            };
+            vector<IndexEntry> entries =
+                collect_minimal_entries(label_count, capacity, evaluate_count, total_subsets);
+            total_entries += entries.size();
             for (IndexEntry& entry : entries)
                 entry.mask = to_global_mask(entry.mask, partition_mask);
             fwrite(&partition_mask, sizeof(uint32_t), 1, f_nei);
@@ -260,13 +317,20 @@ void Graph::build_degree_index() {
         }
     }
 
-    fclose(f_nei);
+    finish_index_file(f_nei, "NEI.bin");
 
+    const double build_ms =
+        chrono::duration<double, milli>(chrono::steady_clock::now() - build_start).count();
     printf("===== Degree sub-index (DLS^de, NEI.bin) =====\n");
     printf("bytes: %lld (%.4f MB)\n\n", bytes, bytes / (1024.0 * 1024.0));
+    printf("[DLS^de] partitions=%llu label_sets=%llu subsets=%llu time_ms=%.4f\n",
+           static_cast<unsigned long long>(total_partitions),
+           static_cast<unsigned long long>(total_entries),
+           static_cast<unsigned long long>(total_subsets), build_ms);
 }
 
 void Graph::build_common_neighbor_index() {
+    const auto build_start = chrono::steady_clock::now();
     struct EdgeData {
         ui u;
         ui v;
@@ -334,15 +398,15 @@ void Graph::build_common_neighbor_index() {
         }
     }
 
-    FILE* f_cno = fopen((graph_dir + "/CNO.bin").c_str(), "wb");
+    FILE* f_cno = fopen((index_dir + "/CNO.bin").c_str(), "wb");
     if (!f_cno) {
-        perror("CNO.bin open failed");
-        return;
+        throw runtime_error("Cannot open CNO.bin for writing");
     }
 
     vector<long long> cno_offsets(n + 2, 0);
     long long current_pos = 0;
     long long bytes = 0;
+    uint64_t total_partitions = 0, total_entries = 0, total_subsets = 0;
 
     // Edge records are already contiguous by source vertex.
     size_t edge_cursor = 0;
@@ -358,6 +422,7 @@ void Graph::build_common_neighbor_index() {
             vector<uint32_t> partition_masks, pattern_partition_ids;
             build_label_partitions(pattern_masks, partition_masks, pattern_partition_ids);
             const uint32_t partition_count = static_cast<uint32_t>(partition_masks.size());
+            total_partitions += partition_count;
             vector<uint32_t> partition_entry_counts;
             partition_entry_counts.reserve(partition_count);
 
@@ -366,8 +431,8 @@ void Graph::build_common_neighbor_index() {
             fwrite(&partition_count, sizeof(uint32_t), 1, f_cno);
             for (uint32_t c = 0; c < partition_count; ++c) {
                 const uint32_t partition_mask = partition_masks[c];
-                const uint32_t local_m = static_cast<uint32_t>(__builtin_popcount(partition_mask));
-                const uint32_t table_size = uint32_t{1} << local_m;
+                const uint32_t label_count =
+                    static_cast<uint32_t>(__builtin_popcount(partition_mask));
                 vector<pair<uint32_t, uint32_t>> local_patterns;
                 for (size_t i = 0; i < edge.patterns.size(); ++i) {
                     if (pattern_partition_ids[i] != c)
@@ -379,16 +444,18 @@ void Graph::build_common_neighbor_index() {
                                                 to_local_mask(b, partition_mask));
                 }
 
-                vector<uint32_t> values(table_size, 0);
-                for (uint32_t q = 1; q < table_size; ++q) {
+                auto evaluate_count = [&](uint32_t q) {
                     uint32_t ordinary_common = 0;
                     for (const auto& [a_local, b_local] : local_patterns) {
                         if ((a_local & q) != 0 && (b_local & q) != 0)
                             ++ordinary_common;
                     }
-                    values[q] = ordinary_common;
-                }
-                vector<IndexEntry> entries = extract_minimal_entries(values);
+                    return ordinary_common;
+                };
+                vector<IndexEntry> entries = collect_minimal_entries(
+                    label_count, static_cast<uint32_t>(local_patterns.size()), evaluate_count,
+                    total_subsets);
+                total_entries += entries.size();
                 for (IndexEntry& entry : entries)
                     entry.mask = to_global_mask(entry.mask, partition_mask);
                 fwrite(&partition_mask, sizeof(uint32_t), 1, f_cno);
@@ -413,16 +480,17 @@ void Graph::build_common_neighbor_index() {
         cno_offsets[u + 1] = current_pos;
     }
 
-    fclose(f_cno);
+    finish_index_file(f_cno, "CNO.bin");
 
-    FILE* f_off = fopen((graph_dir + "/cno_offsets.bin").c_str(), "wb");
+    FILE* f_off = fopen((index_dir + "/cno_offsets.bin").c_str(), "wb");
     if (!f_off) {
-        perror("cno_offsets.bin open failed");
-        return;
+        throw runtime_error("Cannot open cno_offsets.bin for writing");
     }
     fwrite(cno_offsets.data(), sizeof(long long), n + 2, f_off);
-    fclose(f_off);
+    finish_index_file(f_off, "cno_offsets.bin");
 
+    const double build_ms =
+        chrono::duration<double, milli>(chrono::steady_clock::now() - build_start).count();
     printf("===== Common-neighbor-count sub-index (DLS^cn, CNO.bin) =====\n");
     printf("undirected edges: %zu\n", edges.size());
     printf("triangles:        %llu\n", static_cast<unsigned long long>(triangle_count));
@@ -430,10 +498,14 @@ void Graph::build_common_neighbor_index() {
     printf("offsets:          %lld bytes (%.4f MB)\n\n",
            static_cast<long long>(n + 2) * sizeof(long long),
            static_cast<double>((n + 2) * sizeof(long long)) / (1024.0 * 1024.0));
+    printf("[DLS^cn] partitions=%llu label_sets=%llu subsets=%llu time_ms=%.4f\n",
+           static_cast<unsigned long long>(total_partitions),
+           static_cast<unsigned long long>(total_entries),
+           static_cast<unsigned long long>(total_subsets), build_ms);
 }
 
 void Graph::query_degree_index(int label_set_mask, double& query_time) {
-    FILE* f_nei = fopen((graph_dir + "/NEI.bin").c_str(), "rb");
+    FILE* f_nei = fopen((index_dir + "/NEI.bin").c_str(), "rb");
     if (!f_nei) {
         perror("NEI.bin open failed");
         return;
@@ -488,7 +560,7 @@ void Graph::query_degree_index(int label_set_mask, double& query_time) {
 
 void Graph::query_common_neighbor_index(float eps, int label_set_mask, vector<pair<ui, ui>>& edges,
                                         double& query_time) {
-    FILE* f_off = fopen((graph_dir + "/cno_offsets.bin").c_str(), "rb");
+    FILE* f_off = fopen((index_dir + "/cno_offsets.bin").c_str(), "rb");
     if (!f_off) {
         perror("cno_offsets.bin open failed");
         return;
@@ -497,7 +569,7 @@ void Graph::query_common_neighbor_index(float eps, int label_set_mask, vector<pa
     fread(cno_offsets.data(), sizeof(long long), n + 2, f_off);
     fclose(f_off);
 
-    FILE* f_cno = fopen((graph_dir + "/CNO.bin").c_str(), "rb");
+    FILE* f_cno = fopen((index_dir + "/CNO.bin").c_str(), "rb");
     if (!f_cno) {
         perror("CNO.bin open failed");
         return;
@@ -635,8 +707,8 @@ void Graph::query_clusters(float eps, int mu, int label_set_mask) {
 
     for (auto& edge : edges) {
         ui u = edge.first, v = edge.second;
-        similar_degree[u]++;
-        similar_degree[v]++;
+        ++similar_degree[u];
+        ++similar_degree[v];
     }
 
     for (ui u = 1; u <= n; ++u)
@@ -676,7 +748,7 @@ void Graph::query_clusters(float eps, int mu, int label_set_mask) {
 void Graph::write_query_result(float eps, int mu, int label_set_mask, double time_cost) {
     std::string eps_str = std::to_string(eps);
     eps_str = eps_str.substr(0, eps_str.find('.') + 3);
-    std::string out_filename = graph_dir + "/" + eps_str + "-" + std::to_string(mu) + "-" +
+    std::string out_filename = index_dir + "/" + eps_str + "-" + std::to_string(mu) + "-" +
                                std::to_string(label_set_mask) + ".txt";
 
     std::ofstream fout(out_filename);
@@ -687,7 +759,7 @@ void Graph::write_query_result(float eps, int mu, int label_set_mask, double tim
     std::set<int> unique_clusters;
     for (ui u = 1; u <= n; ++u) {
         if (is_core[u]) {
-            core_cnt++;
+            ++core_cnt;
             unique_clusters.insert(find_set(u));
         }
     }

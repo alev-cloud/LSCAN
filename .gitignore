@@ -6,3 +6,5 @@
 *.sqlite
 *.sqlite-journal
 .vscode/
+data/
+results/
