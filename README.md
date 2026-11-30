@@ -66,12 +66,31 @@ printf '0.65 3 1_3_4\n' | ./src/lscan /path/to/graph-directory graph.txt 0 1 /pa
 
 Results are saved beside the index as `epsilon-mu-mask.txt`. Label `i` occupies
 bit `i - 1` in the mask. Each result contains the query parameters, measured
-query time, cluster memberships, and core-vertex flags. Query time covers index
-lookup, similarity evaluation, and clustering; index I/O and result writing
-are excluded.
+query time, cluster memberships, and core-vertex flags.
 
 ## Source files
 
 - `src/Graph.cpp`, `src/Graph.h`: partition-based index construction and queries.
 - `src/main.cpp`: command-line entry point.
 - `src/Utility.cpp`, `src/Utility.h`: shared declarations and file opening.
+
+## Datasets
+
+The six graph datasets are available in the [LSCAN Datasets release](https://github.com/alev-cloud/LSCAN/releases/tag/datasets).
+
+| Dataset | Download |
+| --- | --- |
+| DBLP | [L12_dblp.txt.gz](https://github.com/alev-cloud/LSCAN/releases/download/datasets/L12_dblp.txt.gz) |
+| ML | [L11_ML.txt.gz](https://github.com/alev-cloud/LSCAN/releases/download/datasets/L11_ML.txt.gz) |
+| YouTube | [L12_youtube.txt.gz](https://github.com/alev-cloud/LSCAN/releases/download/datasets/L12_youtube.txt.gz) |
+| S2 | [L12_S2.txt.gz](https://github.com/alev-cloud/LSCAN/releases/download/datasets/L12_S2.txt.gz) |
+| Twitter | [L12_twitter.txt.gz](https://github.com/alev-cloud/LSCAN/releases/download/datasets/L12_twitter.txt.gz) |
+| Orkut | [L12_orkut.txt.gz](https://github.com/alev-cloud/LSCAN/releases/download/datasets/L12_orkut.txt.gz) |
+
+Download [SHA256SUMS](https://github.com/alev-cloud/LSCAN/releases/download/datasets/SHA256SUMS)
+to verify the archives. For example:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
+gzip -dk L12_dblp.txt.gz
+```
